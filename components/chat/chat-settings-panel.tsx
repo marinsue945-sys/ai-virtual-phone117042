@@ -51,6 +51,9 @@ import { ConfirmDialog } from "@/components/ui/modal";
 import { CHAT_SESSION_CSS_EXAMPLE } from "@/lib/css-examples";
 import { Toggle, Input } from "@/components/ui/form";
 import { PageShell } from "@/components/ui/page-shell";
+import { loadMomentPosts } from "@/lib/moments-storage";
+import { isMediaStoreRef, loadMediaObjectUrl } from "@/lib/media-cache-storage";
+import { getChatImageFromIndexedDB } from "@/lib/chat-asset-storage";
 
 // 自定义状态栏预填模板：微博主页（契约=「状态栏」章节整段正文，含【逻辑】【格式】与包裹要求）
 // 预览用的默认示例数据：契约没有自带示例时兜底，字段与下面的微博模板对应
@@ -419,6 +422,7 @@ export function ChatSettingsPanel({
     const [editingCSS, setEditingCSS] = useState(false);
     const [showScreenEffects, setShowScreenEffects] = useState(false);
     const [showSearch, setShowSearch] = useState(false);
+    const [showCharacterAlbum, setShowCharacterAlbum] = useState(false);
     // TA 的电脑：翻看角色云端电脑（连接了角色电脑才显示入口）
     const [showComputer, setShowComputer] = useState(false);
     const [searchQuery, setSearchQuery] = useState("");
@@ -843,6 +847,16 @@ export function ChatSettingsPanel({
                         <div className="menu-label-group"><span className="menu-label">查找聊天记录</span></div>
                         <div className="menu-right"><ChevronRight size={16} /></div>
                     </button>
+                    {!session.isGroup && (
+                        <button className="menu-item" onClick={() => setShowCharacterAlbum(true)}>
+                            <ChatInfoIcon icon={ImageIcon} color={CONTENT_APP_ACCENTS.chat} />
+                            <div className="menu-label-group">
+                                <span className="menu-label">TA 的专属相册</span>
+                                <span className="menu-desc">聊天照片 · 朋友圈 · 收藏</span>
+                            </div>
+                            <div className="menu-right"><ChevronRight size={16} /></div>
+                        </button>
+                    )}
                     {!session.isGroup && isAgentComputerConfigured() && (
                         <button className="menu-item" onClick={() => setShowComputer(true)}>
                             <ChatInfoIcon icon={Laptop} color={BINDING_ACCENTS.memory} />
@@ -1589,6 +1603,16 @@ export function ChatSettingsPanel({
                 />
             )}
 
+            {showCharacterAlbum && !session.isGroup && (
+                <CharacterGeneratedAlbum
+                    key={session.contactId}
+                    characterId={session.contactId}
+                    characterName={characterName}
+                    currentSessionId={session.id}
+                    onClose={() => setShowCharacterAlbum(false)}
+                />
+            )}
+
             {/* Sub-page: Search History */}
             {showSearch && (
                 <div style={{ position: "absolute", inset: 0, zIndex: 9999, background: "#ffffff" }}>
@@ -1769,5 +1793,310 @@ export function ChatSettingsPanel({
                 </div>
             )}
         </PageShell>
+    );
+}
+
+
+// Personal generated-photo album. Read-only access to existing chat and moment
+// media; favorites store IDs only and never delete or duplicate source media.
+type CharacterAlbumPhoto = {
+    id: string;
+    source: "chat" | "moments";
+    createdAt: string;
+    url: string;
+    fallback?: string;
+    description: string;
+};
+
+function collectCharacterAlbum(characterId: string, currentSessionId: string): CharacterAlbumPhoto[] {
+    const photos: CharacterAlbumPhoto[] = [];
+    const sessionIds = new Set([
+        currentSessionId,
+        ...loadChatSessions()
+            .filter(item => !item.isGroup && item.contactId === characterId)
+            .map(item => item.id),
+    ]);
+
+    for (const sessionId of sessionIds) {
+        for (const msg of loadChatMessages(sessionId)) {
+            if (msg.role !== "assistant" || msg.isRetracted) continue;
+            if (msg.senderCharacterId && msg.senderCharacterId !== characterId) continue;
+            const data = msg.mediaData;
+            const isGenerated = data?.imageGenerationStatus === "generated"
+                || Boolean(data?.imageGenerationMediaRef || data?.imageGenerationPrompt);
+            if (!isGenerated) continue;
+            const url = msg.mediaUrl || data?.imageGenerationMediaRef;
+            if (!url || data?.mediaCleanedAt) continue;
+            photos.push({
+                id: `chat:${msg.id}`,
+                source: "chat",
+                createdAt: msg.createdAt,
+                url,
+                fallback: data?.imageGenerationMediaRef,
+                description: data?.label || "聊天照片",
+            });
+        }
+    }
+
+    for (const post of loadMomentPosts()) {
+        if (post.authorType !== "character" || post.authorId !== characterId) continue;
+        if (!post.photoUrl || post.photoCleanedAt) continue;
+        if (post.photoGenerationStatus !== "generated" && !post.photoDescription) continue;
+        photos.push({
+            id: `moments:${post.id}`,
+            source: "moments",
+            createdAt: post.createdAt,
+            url: post.photoUrl,
+            description: post.photoDescription || post.content || "朋友圈照片",
+        });
+    }
+    return photos.sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0));
+}
+
+function useCharacterAlbumImage(photo: CharacterAlbumPhoto) {
+    const [src, setSrc] = useState("");
+    const [failed, setFailed] = useState(false);
+
+    useEffect(() => {
+        let active = true;
+        let objectUrl = "";
+        setSrc("");
+        setFailed(false);
+
+        async function resolve(raw: string): Promise<string | null> {
+            if (isMediaStoreRef(raw)) return loadMediaObjectUrl(raw);
+            if (raw.startsWith("asset://")) {
+                return getChatImageFromIndexedDB(raw.slice(8));
+            }
+            if (/^(data:image\/|https?:\/\/|blob:)/i.test(raw)) return raw;
+            return null;
+        }
+
+        void (async () => {
+            let value = await resolve(photo.url).catch(() => null);
+            if (!value && photo.fallback && photo.fallback !== photo.url) {
+                value = await resolve(photo.fallback).catch(() => null);
+            }
+            if (!active) {
+                if (value?.startsWith("blob:") &&
+                    (isMediaStoreRef(photo.url) || isMediaStoreRef(photo.fallback || ""))) {
+                    URL.revokeObjectURL(value);
+                }
+                return;
+            }
+            if (value?.startsWith("blob:") &&
+                (isMediaStoreRef(photo.url) || isMediaStoreRef(photo.fallback || ""))) {
+                objectUrl = value;
+            }
+            if (value) setSrc(value);
+            else setFailed(true);
+        })();
+
+        return () => {
+            active = false;
+            if (objectUrl) URL.revokeObjectURL(objectUrl);
+        };
+    }, [photo.url, photo.fallback]);
+
+    return { src, failed, setFailed };
+}
+
+function CharacterAlbumTile({ photo, favorite, onOpen }: {
+    photo: CharacterAlbumPhoto;
+    favorite: boolean;
+    onOpen: () => void;
+}) {
+    const { src, failed, setFailed } = useCharacterAlbumImage(photo);
+    return (
+        <button type="button" onClick={onOpen}
+            aria-label={photo.description}
+            className="relative aspect-square overflow-hidden rounded-xl bg-[var(--c-page-body-bg)] border border-black/10">
+            {src && !failed ? (
+                <img src={src} alt="" loading="lazy" decoding="async"
+                    onError={() => setFailed(true)} className="h-full w-full object-cover" />
+            ) : (
+                <span className="absolute inset-0 flex flex-col items-center justify-center gap-1 opacity-60 text-xs">
+                    <ImageIcon size={20} />
+                    {failed ? "图片已不可用" : "加载中…"}
+                </span>
+            )}
+            <span className="absolute bottom-1.5 left-1.5 rounded-full bg-black/50 px-2 py-0.5 text-[10px] text-white">
+                {photo.source === "chat" ? "聊天" : "朋友圈"}
+            </span>
+            {favorite && <span className="absolute right-2 top-1 text-white drop-shadow">♥</span>}
+        </button>
+    );
+}
+
+function CharacterAlbumPreview({ photo, favorite, onFavorite, onClose }: {
+    photo: CharacterAlbumPhoto;
+    favorite: boolean;
+    onFavorite: () => void;
+    onClose: () => void;
+}) {
+    const { src, failed, setFailed } = useCharacterAlbumImage(photo);
+    const [saving, setSaving] = useState(false);
+    const [notice, setNotice] = useState("");
+
+    async function savePhoto() {
+        if (!src || failed || saving) return;
+        setSaving(true);
+        setNotice("");
+        try {
+            const response = await fetch(src);
+            if (!response.ok) throw new Error("图片读取失败");
+            const blob = await response.blob();
+            if (!blob.type.startsWith("image/")) throw new Error("图片格式无效");
+            const extension = blob.type === "image/png" ? "png"
+                : blob.type === "image/webp" ? "webp"
+                : blob.type === "image/gif" ? "gif"
+                : blob.type === "image/jpeg" ? "jpg" : "img";
+            await downloadFile(blob, `char-photo-${photo.id.replace(/[^a-zA-Z0-9_-]/g, "-")}.${extension}`);
+        } catch {
+            setNotice("无法打开保存功能。可长按图片保存，或在 Safari 中重试。");
+        } finally {
+            setSaving(false);
+        }
+    }
+
+    return (
+        <div className="absolute inset-0 z-20 flex flex-col bg-black/95 text-white" role="dialog" aria-modal="true" aria-label="照片预览">
+            <div className="flex justify-end px-4 pb-2 pt-4">
+                <button type="button" onClick={onClose} aria-label="关闭预览" className="p-2"><X size={24} /></button>
+            </div>
+            <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto px-2">
+                {src && !failed ? (
+                    <img src={src} alt={photo.description} onError={() => setFailed(true)}
+                        className="max-h-full max-w-full object-contain" />
+                ) : (
+                    <span className="text-sm opacity-70">{failed ? "原图已不可用" : "正在读取图片…"}</span>
+                )}
+            </div>
+            <div className="shrink-0 px-4 pt-3 pb-5" style={{ paddingBottom: "max(20px, env(safe-area-inset-bottom))" }}>
+                <p className="text-xs text-white/60">
+                    {new Date(photo.createdAt).toLocaleString("zh-CN")} · {photo.source === "chat" ? "聊天照片" : "朋友圈"}
+                </p>
+                <p className="mt-1 max-h-20 overflow-auto text-sm text-white/85">{photo.description}</p>
+                <div className="mt-4 flex gap-2">
+                    <button type="button" onClick={onFavorite}
+                        className="flex-1 rounded-full bg-white/15 px-3 py-3 text-sm">
+                        {favorite ? "♥ 已收藏" : "♡ 收藏"}
+                    </button>
+                    <button type="button" onClick={() => void savePhoto()}
+                        disabled={!src || failed || saving}
+                        className="flex-1 rounded-full bg-white/15 px-3 py-3 text-sm disabled:opacity-40">
+                        {saving ? "正在保存…" : "保存图片"}
+                    </button>
+                </div>
+                {notice && <p role="alert" className="mt-2 text-xs text-white/80">{notice}</p>}
+            </div>
+        </div>
+    );
+}
+
+function CharacterGeneratedAlbum({ characterId, characterName, currentSessionId, onClose }: {
+    characterId: string;
+    characterName: string;
+    currentSessionId: string;
+    onClose: () => void;
+}) {
+    const storageKey = `phone-character-album-favorites-v1:${characterId}`;
+    const [photos, setPhotos] = useState(() => collectCharacterAlbum(characterId, currentSessionId));
+    const [favorites, setFavorites] = useState<string[]>(() => {
+        try {
+            const value: unknown = JSON.parse(localStorage.getItem(storageKey) || "[]");
+            return Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : [];
+        } catch { return []; }
+    });
+    const [filter, setFilter] = useState<"all" | "chat" | "moments" | "favorites">("all");
+    const [limit, setLimit] = useState(30);
+    const [selected, setSelected] = useState<CharacterAlbumPhoto | null>(null);
+    const [notice, setNotice] = useState("");
+
+    const filtered = photos.filter(photo => filter === "all"
+        || (filter === "favorites" ? favorites.includes(photo.id) : photo.source === filter));
+    const visible = filtered.slice(0, limit);
+    const groups: { date: string; items: CharacterAlbumPhoto[] }[] = [];
+    for (const photo of visible) {
+        const timestamp = Date.parse(photo.createdAt);
+        const date = Number.isFinite(timestamp)
+            ? new Date(timestamp).toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric" })
+            : "日期未知";
+        const last = groups[groups.length - 1];
+        if (last?.date === date) last.items.push(photo);
+        else groups.push({ date, items: [photo] });
+    }
+
+    function toggleFavorite(id: string) {
+        const next = favorites.includes(id) ? favorites.filter(item => item !== id) : [...favorites, id];
+        try {
+            localStorage.setItem(storageKey, JSON.stringify(next));
+            setFavorites(next);
+            setNotice("");
+        } catch {
+            setNotice("收藏未保存：浏览器存储不可用。");
+        }
+    }
+
+    const tabs = [
+        ["all", "全部"],
+        ["chat", "聊天"],
+        ["moments", "朋友圈"],
+        ["favorites", "收藏"],
+    ] as const;
+
+    return (
+        <div className="absolute inset-0 z-[9999] bg-[var(--c-page-body-bg)] text-[var(--c-text)]">
+            <PageShell title="专属相册" onBack={onClose}
+                rightAction={<button type="button" className="px-3 py-2 text-xs"
+                    onClick={() => setPhotos(collectCharacterAlbum(characterId, currentSessionId))}>刷新</button>}>
+                <div className="px-4 pb-5 pt-3">
+                    <div className="mb-4 rounded-2xl border border-black/10 p-4">
+                        <div className="text-xs tracking-wider opacity-60">PRIVATE ALBUM</div>
+                        <div className="mt-1 text-xl font-semibold">{characterName} 的照片</div>
+                        <div className="mt-1 text-xs opacity-60">{photos.length} 张照片 · {photos.filter(p => favorites.includes(p.id)).length} 张收藏</div>
+                    </div>
+                    <div className="mb-4 grid grid-cols-4 gap-1.5">
+                        {tabs.map(([id, label]) => (
+                            <button type="button" key={id} aria-pressed={filter === id}
+                                onClick={() => { setFilter(id); setLimit(30); }}
+                                className={`rounded-full border px-2 py-2 text-sm ${filter === id ? "border-current font-semibold" : "border-transparent opacity-60"}`}>
+                                {label}
+                            </button>
+                        ))}
+                    </div>
+                    {filtered.length === 0 && (
+                        <div className="ui-empty py-10">
+                            <ImageIcon size={32} />
+                            <span className="menu-desc">{filter === "favorites" ? "还没有收藏的照片" : "暂时没有可用的照片"}</span>
+                        </div>
+                    )}
+                    {groups.map(group => (
+                        <section key={group.date} className="mb-5">
+                            <h3 className="mb-2 text-sm font-medium">{group.date}</h3>
+                            <div className="grid grid-cols-3 gap-2">
+                                {group.items.map(photo => (
+                                    <CharacterAlbumTile key={photo.id} photo={photo}
+                                        favorite={favorites.includes(photo.id)}
+                                        onOpen={() => setSelected(photo)} />
+                                ))}
+                            </div>
+                        </section>
+                    ))}
+                    {visible.length < filtered.length && (
+                        <button type="button" className="ui-btn ui-btn-ghost ui-btn-bordered-ghost w-full"
+                            onClick={() => setLimit(value => value + 30)}>查看更多照片</button>
+                    )}
+                    <p className="mt-4 text-xs leading-relaxed opacity-60">
+                        相册汇总现有聊天和朋友圈图片。收藏仅保存标记，原图被清理或删除后可能无法查看；重要照片请保存到手机。
+                    </p>
+                </div>
+            </PageShell>
+            {selected && <CharacterAlbumPreview key={selected.id}
+                photo={selected} favorite={favorites.includes(selected.id)}
+                onFavorite={() => toggleFavorite(selected.id)}
+                onClose={() => setSelected(null)} />}
+            {notice && <div role="alert" className="absolute bottom-16 left-4 right-4 z-30 rounded-xl bg-black/85 p-3 text-center text-sm text-white">{notice}</div>}
+        </div>
     );
 }
