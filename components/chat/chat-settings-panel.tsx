@@ -1961,8 +1961,12 @@ function CharacterAlbumPreview({ photo, favorite, onFavorite, onClose }: {
 
     return (
         <div className="absolute inset-0 z-20 flex flex-col bg-black/95 text-white" role="dialog" aria-modal="true" aria-label="照片预览">
-            <div className="flex justify-end px-4 pb-2 pt-4">
-                <button type="button" onClick={onClose} aria-label="关闭预览" className="p-2"><X size={24} /></button>
+            <div className="flex shrink-0 justify-end px-4 pb-2"
+                style={{ paddingTop: "max(56px, calc(env(safe-area-inset-top, 0px) + 12px))" }}>
+                <button type="button" onClick={onClose} aria-label="关闭预览"
+                    className="flex h-12 w-12 items-center justify-center rounded-full bg-white/15 touch-manipulation">
+                    <X size={24} />
+                </button>
             </div>
             <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto px-2">
                 {src && !failed ? (
@@ -1986,6 +1990,10 @@ function CharacterAlbumPreview({ photo, favorite, onFavorite, onClose }: {
                         disabled={!src || failed || saving}
                         className="flex-1 rounded-full bg-white/15 px-3 py-3 text-sm disabled:opacity-40">
                         {saving ? "正在保存…" : "保存图片"}
+                    </button>
+                    <button type="button" onClick={onClose}
+                        className="flex-1 rounded-full bg-white/15 px-3 py-3 text-sm touch-manipulation">
+                        关闭预览
                     </button>
                 </div>
                 {notice && <p role="alert" className="mt-2 text-xs text-white/80">{notice}</p>}
