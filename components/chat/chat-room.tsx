@@ -1,4 +1,5 @@
 "use client";
+import { DocumentPicker } from "@/components/document-picker";
 
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, isReadingDiscussMessage, isSystemInstructionMessage, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled } from "@/lib/chat-storage";
@@ -817,6 +818,10 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
             />
 
             <div className="chat-input-actions">
+				<DocumentPicker
+    disabled={inputLocked || isGenerating}
+    onRead={(text) => appendText(text)}
+/>
                 <button
                     onClick={onToggleOfflineMode}
                     className="ui-bare-btn text-[var(--c-text)] chat-offline-toggle"
@@ -1028,6 +1033,10 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
                 placeholder={isSpectator ? "围观中，点右侧按钮推进他们的线下互动" : undefined}
             />
             <div className="chat-input-actions">
+				<DocumentPicker
+    disabled={isSpectator || isOfflineGenerating}
+    onRead={(text) => appendText(text)}
+/>
                 <button
                     type="button"
                     onClick={onToggleOfflineMode}
