@@ -1,5 +1,6 @@
 "use client";
 import { DocumentPicker } from "@/components/document-picker";
+import { DocumentMessage, hasDocumentMessage } from "@/components/document-message";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -208,6 +209,7 @@ const StoryComposer = memo(function StoryComposer({
   onStop: () => void;
 }) {
   const [draft, setDraft] = useState("");
+  const [pendingDocument, setPendingDocument] = useState<string>("");
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lastAppendIdRef = useRef<number | null>(appendRequest?.id ?? null);
 
@@ -228,9 +230,10 @@ const StoryComposer = memo(function StoryComposer({
       onStop();
       return;
     }
-    const text = draft.trim();
+    const text = [draft.trim(), pendingDocument.trim()].filter(Boolean).join("\n\n");
     if (!text) return;
     setDraft("");
+    setPendingDocument("");
     requestAnimationFrame(() => {
       const textarea = textareaRef.current;
       if (textarea) resizeStoryComposerTextarea(textarea);
@@ -239,11 +242,43 @@ const StoryComposer = memo(function StoryComposer({
   };
 
   return (
-    <div className="story-composer">
+   <div className="story-composer" style={{ flexWrap: pendingDocument ? "wrap" : undefined }}>
+    {pendingDocument && (
+        <div style={{
+            display: "flex",
+            alignItems: "center",
+            flex: "0 0 100%",
+            boxSizing: "border-box",
+            gap: 10,
+            padding: "10px 12px",
+            marginBottom: 8,
+            border: "1px solid rgba(128,128,128,0.25)",
+            borderRadius: 12,
+        }}>
+            <span style={{ fontSize: 24 }}>📄</span>
+            <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
+                <div style={{ fontSize: 13, fontWeight: 500 }}>
+                    {pendingDocument.match(/【参考文档：([^】\r\n]+)】/)?.[1] || "参考文档"}
+                </div>
+                <div style={{ fontSize: 11, opacity: 0.6 }}>
+                    已读取 · 待发送
+                </div>
+            </div>
+            <button
+                type="button"
+                className="ui-bare-btn"
+                aria-label="移除文档"
+                onClick={() => setPendingDocument("")}
+                style={{ fontSize: 22 }}
+            >
+                ×
+            </button>
+        </div>
+    )}
       <DocumentPicker
     disabled={isGenerating}
     onRead={(text) => {
-        setDraft(prev => prev + text);
+        setPendingDocument(text);
         requestAnimationFrame(() => {
             const textarea = textareaRef.current;
             if (textarea) {
@@ -275,7 +310,7 @@ const StoryComposer = memo(function StoryComposer({
         onClick={submit}
         aria-label={isGenerating ? "停止剧情生成" : "发送剧情输入"}
         title={isGenerating ? "停止剧情生成" : "发送剧情输入"}
-        disabled={!isGenerating && !draft.trim()}
+        disabled={!isGenerating && !draft.trim() && !pendingDocument.trim()}
       >
         {isGenerating ? <StopIcon width={17} height={17} /> : <PaperAirplaneIcon width={17} height={17} className="story-send-icon" />}
       </button>
@@ -1174,7 +1209,9 @@ export function StoryApp({ onClose }: StoryAppProps) {
                                 <button onClick={handleStoryEditSave} className="story-inline-edit-btn story-inline-edit-btn-save">保存</button>
                               </div>
                             </div>
-                          ) : (
+                     ) : message.role === "user" && hasDocumentMessage(message.rawContent) ? (
+    <DocumentMessage content={message.rawContent} />
+) : (
                             <StoryHtmlRenderer
                               content={message.renderedContent || message.rawContent}
                               messageId={message.id}
