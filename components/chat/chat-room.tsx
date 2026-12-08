@@ -1,5 +1,6 @@
 "use client";
-
+import { DocumentPicker } from "@/components/document-picker";
+import { hasDocumentMessage } from "@/components/document-message";
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, isReadingDiscussMessage, isSystemInstructionMessage, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled } from "@/lib/chat-storage";
 import { cleanStreamText, splitStreamPreviewSegments, stripLiteralTexts, stripXmlTagBlocks } from "@/lib/stream-preview";
@@ -661,6 +662,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     onSendSticker,
 }, ref) {
     const [inputText, setInputText] = useState("");
+	const [pendingDocument, setPendingDocument] = useState<string>("");
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
     // 表情包搜索联想：ESC/失焦置 true 隐藏，输入变化重新开启
     const [suggestClosed, setSuggestClosed] = useState(false);
@@ -703,11 +705,11 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
             onStopGeneration();
             return;
         }
-        const trimmed = inputText.trim();
-        if (!trimmed) return;
+const trimmed = [inputText.trim(), pendingDocument.trim()].filter(Boolean).join("\n\n");        if (!trimmed) return;
         if (!onSendText(trimmed)) return;
         setInputText("");
         resetTextareaHeight();
+		setPendingDocument("");
         onClosePanels();
     };
 
@@ -778,6 +780,36 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                     onClose={() => setSuggestClosed(true)}
                 />
             )}
+			{pendingDocument && (
+    <div style={{
+        display: "flex",
+        alignItems: "center",
+        gap: 10,
+        padding: "10px 12px",
+        marginBottom: 8,
+        border: "1px solid rgba(128,128,128,0.25)",
+        borderRadius: 12,
+    }}>
+        <span style={{ fontSize: 24 }}>📄</span>
+        <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
+            <div style={{ fontSize: 13, fontWeight: 500 }}>
+                {pendingDocument.match(/【参考文档：([^】\r\n]+)】/)?.[1] || "参考文档"}
+            </div>
+            <div style={{ fontSize: 11, opacity: 0.6 }}>
+                已读取 · 待发送
+            </div>
+        </div>
+        <button
+            type="button"
+            className="ui-bare-btn"
+            aria-label="移除文档"
+            onClick={() => setPendingDocument("")}
+            style={{ fontSize: 22 }}
+        >
+            ×
+        </button>
+    </div>
+)}
             <textarea
                 ref={textareaRef}
                 rows={1}
@@ -817,6 +849,10 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
             />
 
             <div className="chat-input-actions">
+				<DocumentPicker
+    disabled={inputLocked || isGenerating}
+    onRead={(text) => setPendingDocument(text)}
+/>
                 <button
                     onClick={onToggleOfflineMode}
                     className="ui-bare-btn text-[var(--c-text)] chat-offline-toggle"
@@ -839,7 +875,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                 </button>
                 <button
                     onClick={handleSubmit}
-                    disabled={!isGenerating && (inputLocked || !inputText.trim())}
+                   disabled={!isGenerating && (inputLocked || (!inputText.trim() && !pendingDocument.trim()))}
                     style={inputLocked && !isGenerating ? { opacity: 0.35 } : undefined}
                     className="ui-bare-btn text-[var(--c-text)]"
                     aria-label={isGenerating ? "停止本轮生成" : "发送"}
@@ -1028,6 +1064,10 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
                 placeholder={isSpectator ? "围观中，点右侧按钮推进他们的线下互动" : undefined}
             />
             <div className="chat-input-actions">
+				<DocumentPicker
+    disabled={isSpectator || isOfflineGenerating}
+    onRead={(text) => appendText(text)}
+/>
                 <button
                     type="button"
                     onClick={onToggleOfflineMode}
@@ -5803,7 +5843,8 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     const cardStateValues = msg.freshStateValues ?? msg.stateValues;
                     const isSilentThought = !visibleContent && !renderMsg.mediaType && hasFoldedPanel && msg.role !== "user";
                     const isStandaloneHtmlPreview = !renderMsg.mediaType && isStandaloneHtmlPreviewContent(bubbleDisplayContent);
-                    const isMediaBubble = (renderMsg.mediaType && CHAT_MEDIA_BUBBLE_TYPES.has(renderMsg.mediaType)) || isStandaloneHtmlPreview;
+const isDocumentBubble = renderMsg.role === "user" && !renderMsg.isRetracted && !renderMsg.mediaType && hasDocumentMessage(bubbleDisplayContent);				    
+				const isMediaBubble = (renderMsg.mediaType && CHAT_MEDIA_BUBBLE_TYPES.has(renderMsg.mediaType)) || isStandaloneHtmlPreview||isDocumentBubble;
                     // Empty bubble: no visible content AND no visual media AND no folded panel.
                     const isEmptyBubble = !isVisualMedia && !visibleContent && uiRole(msg) !== "system" && !hasFoldedPanel;
                     const selectableStoredId = getSelectableStoredMessageId(msg);
