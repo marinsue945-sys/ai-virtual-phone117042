@@ -1,5 +1,5 @@
 "use client";
-
+import { DocumentPicker } from "@/components/document-picker";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -209,7 +209,7 @@ const StoryComposer = memo(function StoryComposer({
 }) {
   const [draft, setDraft] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const lastAppendIdRef = useRef<number | null>(null);
+  const lastAppendIdRef = useRef<number | null>(appendRequest?.id ?? null);
 
   useEffect(() => {
     if (!appendRequest || appendRequest.id === lastAppendIdRef.current) return;
@@ -240,6 +240,19 @@ const StoryComposer = memo(function StoryComposer({
 
   return (
     <div className="story-composer">
+      <DocumentPicker
+    disabled={isGenerating}
+    onRead={(text) => {
+        setDraft(prev => prev + text);
+        requestAnimationFrame(() => {
+            const textarea = textareaRef.current;
+            if (textarea) {
+                resizeStoryComposerTextarea(textarea);
+                textarea.focus();
+            }
+        });
+    }}
+/>
       <textarea
         ref={textareaRef}
         rows={1}
@@ -1210,6 +1223,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
       </div>
 
       <StoryComposer
+        key={activeSessionId}
         characterName={currentCharacter.name}
         isGenerating={isGenerating}
         appendRequest={composerAppendRequest}
