@@ -1,5 +1,6 @@
 "use client";
-
+import { DocumentPicker } from "@/components/document-picker";
+import { DocumentMessage, hasDocumentMessage } from "@/components/document-message";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -462,6 +463,10 @@ export function MascotChatRoom({ onBack, onDeleted }: MascotChatRoomProps) {
     const [backgroundUrl, setBackgroundUrl] = useState("");
     const [inputText, setInputText] = useState("");
     const [pendingImages, setPendingImages] = useState<string[]>([]);
+    const [pendingDocument, setPendingDocument] = useState("");
+    useEffect(() => {
+    setPendingDocument("");
+}, [chat.activeSessionId]);
     const [imagePreviewCache, setImagePreviewCache] = useState<Record<string, string>>({});
     const [showEmojiPanel, setShowEmojiPanel] = useState(false);
     const [showInfo, setShowInfo] = useState(false);
@@ -685,9 +690,10 @@ export function MascotChatRoom({ onBack, onDeleted }: MascotChatRoomProps) {
             stopMascotGeneration();
             return;
         }
-        const text = inputText.trim();
+        const text = [inputText.trim(), pendingDocument.trim()].filter(Boolean).join("\n\n");
         if (!text && pendingImages.length === 0) return;
         setInputText("");
+        setPendingDocument("");
         textareaRef.current?.style.setProperty("height", "auto");
         const images = pendingImages;
         setPendingImages([]);
@@ -1087,9 +1093,11 @@ export function MascotChatRoom({ onBack, onDeleted }: MascotChatRoomProps) {
                                 >
                                     {renderMascotContextMenu(rawIndex, msg.role)}
                                     {renderImages(msg)}
-                                    {getMascotMessageText(msg) ? (
-                                        <BilingualTextBlock text={getMascotMessageText(msg)} mode="markdown" defaultExpanded />
-                                    ) : null}
+                                    {isUser && hasDocumentMessage(getMascotMessageText(msg)) ? (
+    <DocumentMessage content={getMascotMessageText(msg)} />
+) : getMascotMessageText(msg) ? (
+    <BilingualTextBlock text={getMascotMessageText(msg)} mode="markdown" defaultExpanded />
+) : null}
                                 </div>
                             </div>
                             {isUser && <UserAvatar identity={identity} />}
@@ -1107,7 +1115,38 @@ export function MascotChatRoom({ onBack, onDeleted }: MascotChatRoomProps) {
                 <div style={{ overflowAnchor: "auto", height: 1 }} />
             </div>
 
-            <div className="chat-input-bar chat-room-main-pane flex flex-col" data-ui="input">
+            <div className="chat-input-bar chat-room-main-pane flex flex-col" data-ui="input">    
+{pendingDocument && (
+    <div style={{
+        display: "flex",
+        alignItems: "center",
+        gap: 10,
+        padding: "10px 12px",
+        marginBottom: 8,
+        border: "1px solid rgba(128,128,128,0.25)",
+        borderRadius: 12,
+        minWidth: 0
+    }}>
+        <span style={{ fontSize: 24 }}>📄</span>
+        <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
+            <div style={{ fontSize: 13, fontWeight: 500 }}>
+                {pendingDocument.match(/【参考文档：([^】\r\n]+)】/)?.[1] || "参考文档"}
+            </div>
+            <div style={{ fontSize: 11, opacity: 0.6 }}>
+                已读取 · 待发送
+            </div>
+        </div>
+        <button
+            type="button"
+            className="ui-bare-btn"
+            aria-label="移除文档"
+            onClick={() => setPendingDocument("")}
+            style={{ fontSize: 22 }}
+        >
+            ×
+        </button>
+    </div>
+)}
                 {pendingImages.length > 0 && (
                     <div className="mascot-pending-strip">
                         {pendingImages.map((ref, idx) => {
@@ -1154,6 +1193,11 @@ export function MascotChatRoom({ onBack, onDeleted }: MascotChatRoomProps) {
                        字留在框里；发送键在思考中仍是停止键。 */
                 />
                 <div className="chat-input-actions">
+                    <DocumentPicker
+    key={chat.activeSessionId ?? "mascot-document-picker"}
+    disabled={chat.isThinking}
+    onRead={(text) => setPendingDocument(text)}
+/>
                     <label
                         className="ui-bare-btn text-[var(--c-text)]"
                         aria-disabled={chat.isThinking || pendingImages.length >= 4}
@@ -1186,7 +1230,7 @@ export function MascotChatRoom({ onBack, onDeleted }: MascotChatRoomProps) {
                     <button
                         type="button"
                         onClick={() => void handleSend()}
-                        disabled={!chat.isThinking && !inputText.trim() && pendingImages.length === 0}
+                        disabled={!chat.isThinking && !inputText.trim() && pendingImages.length === 0 && !pendingDocument.trim()}
                         className="ui-bare-btn text-[var(--c-text)]"
                         aria-label={chat.isThinking ? "停止生成" : "发送"}
                     >
