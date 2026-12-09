@@ -14,7 +14,7 @@ async function readDocument(file: File): Promise<string> {
 
     let text = "";
 
-    if (ext === "txt" || ext === "md") {
+   if (ext === "txt" || ext === "md" || ext === "json") {
         text = await file.text();
     } else if (ext === "docx") {
         const zip = await JSZip.loadAsync(
@@ -48,7 +48,7 @@ async function readDocument(file: File): Promise<string> {
             ).map(t => t.textContent || "").join("")
         ).join("\n");
     } else {
-        throw new Error("暂时只支持 TXT、MD 和 DOCX 文件。");
+        throw new Error("暂时只支持 TXT、MD、DOCX 和 JSON 文件。");
     }
 
     text = text.trim();
@@ -121,7 +121,7 @@ export function DocumentPicker({
             <input
                 ref={fileRef}
                 type="file"
-                accept=".txt,.md,.docx"
+                accept=".txt,.md,.docx,.json,application/json"
                 style={{ display: "none" }}
                 onChange={(e) => {
                     const file = e.target.files?.[0];
