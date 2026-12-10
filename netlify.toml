@@ -80,9 +80,4 @@
   [headers.values]
     Cache-Control = "public, max-age=31536000, immutable"
 
-# Cloudflare AI image generation proxy
-[[redirects]]
-  from = "/phone-image-api/*"
-  to = "https://phone-image-api.marinsue945.workers.dev/:splat"
-  status = 200
-  force = true
+
