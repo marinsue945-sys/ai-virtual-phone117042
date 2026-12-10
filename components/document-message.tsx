@@ -75,6 +75,11 @@ export function DocumentMessage({
                             style={{
                                 whiteSpace: "pre-wrap",
                                 overflowWrap: "anywhere",
+                                background: "#2563eb",
+color: "#ffffff",
+padding: "8px 12px",
+borderRadius: 12,
+alignSelf: "flex-end",
                             }}
                         >
                             {part.text}
