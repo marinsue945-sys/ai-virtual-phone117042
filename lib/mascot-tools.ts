@@ -245,12 +245,41 @@ const READ_CHARACTER_SCHEMA = {
 const CREATE_CHARACTER_SCHEMA = {
     type: "object",
     properties: {
+        userIdentityAction: {
+            type: "string",
+            enum: ["pending", "confirmed", "skip"],
+            description: "用户身份确认状态。pending表示尚未确认，confirmed表示用户已明确同意身份草稿并授权创建，skip表示仅创建角色卡。禁止替用户擅自确认。"
+        },
+        userName: {
+            type: "string",
+            description: "用户扮演的人物姓名"
+        },
+        userBio: {
+            type: "string",
+            description: "用户人物的完整人设、外貌、性格、背景及经历"
+        },
+        userGender: {
+            type: "string",
+            description: "用户人物的性别"
+        },
+        userAge: {
+            type: "string",
+            description: "用户人物的年龄"
+        },
+        userOccupation: {
+            type: "string",
+            description: "用户人物的职业或社会身份"
+        },
+        userCustomSettings: {
+            type: "string",
+            description: "用户与AI角色的关系、共同经历、行为习惯及其他补充设定"
+        },
         name: { type: "string", description: "角色全名" },
         persona: { type: "string", description: "完整人设（7 段式 markdown）" },
         personality: { type: "string", description: "性格简介（80-200 字）" },
         briefPersona: { type: "string", description: "简量版人设（可选，100-200 字）：写给同世界且与该角色有关联的其他角色看，让它们提到或与它互动时不 OOC" },
     },
-    required: ["name", "persona", "personality"],
+        required: ["name", "persona", "personality", "userIdentityAction"],
     additionalProperties: false,
 };
 
@@ -946,10 +975,10 @@ export const MASCOT_TOOL_PACKAGES: MascotToolPackage[] = [
     {
         id: "character_pack",
         label: "角色卡套件",
-        description: "创建 / 修改 / 查看 角色卡。角色由 name/persona/personality 三个字段组成，可另写简量人设 briefPersona（给同世界有关联的角色看，防 OOC）。",
+                description: "创建 / 修改 / 查看 角色卡。角色由 name/persona/personality 三个字段组成，可另写简量人设 briefPersona（给同世界有关联的角色看，防 OOC）。当用户发送文档并要求创建角色时，必须先主动询问用户想扮演什么身份，结合文档推荐身份方向，允许自由定制，再根据用户回答提供完整身份草稿。等待用户明确同意草稿并授权创建后，才能创建角色卡及对应用户身份并自动绑定。用户明确不需要身份时可以仅创建角色卡。",
         subTools: [
             { name: "读取角色", description: "不传 name 时列出所有角色；传 name 时返回完整字段。", parameterSchema: READ_CHARACTER_SCHEMA },
-            { name: "创建角色", description: "新建一张角色卡。persona 必须包含 7 段式人设（基础信息/外貌/世界观/性格/补充信息/经历）。", parameterSchema: CREATE_CHARACTER_SCHEMA },
+                        { name: "创建角色", description: "新建角色卡，persona 必须遵循原有7段式人设规范。用户上传文档并要求创建角色时，无论文档是否已有用户人设，都必须先询问用户想扮演什么样的人物。结合文档的世界观、角色背景和人物关系，提供2至4种有针对性的身份方向，并允许用户完全自定义。等待用户回复后，根据用户的喜好设计完整身份草稿，包括姓名、年龄、性别、外貌、性格、职业、背景、共同经历及与AI角色的关系。用户可以自由修改身份草稿。必须等待用户明确同意最终身份草稿并授权创建，才可以调用创建角色工具，设置userIdentityAction为confirmed，同时填写userName、userBio、userGender、userAge、userOccupation、userCustomSettings，并让AI角色人设中的双方关系与用户身份保持一致。询问、推荐和修改草稿阶段只回复文字，不执行创建操作。不得把用户上传文档的行为视为身份确认，不得替用户确认。如果用户明确表示不需要创建用户身份，或者普通创建请求仅要求角色卡，则设置userIdentityAction为skip，不填写用户身份字段。", parameterSchema: CREATE_CHARACTER_SCHEMA },
             { name: "更新角色字段", description: "修改某角色的单个字段（name/persona/personality）。", parameterSchema: UPDATE_CHARACTER_FIELD_SCHEMA },
         ],
         usageGuide: CHARACTER_CARD_PROMPT,
@@ -1899,12 +1928,76 @@ async function handleReadCharacter(args: Record<string, unknown>): Promise<ToolR
     return { name: "读取角色", success: true, data: parts.join("\n") };
 }
 
+
 async function handleCreateCharacter(args: Record<string, unknown>): Promise<ToolResult> {
     const { loadCharacters, saveCharacters } = await import("./character-storage");
+
+    const readText = (key: string): string => {
+        const value = args[key];
+        return typeof value === "string" ? value.trim() : "";
+    };
+
+    // 检查用户身份确认状态
+    const identityAction = readText("userIdentityAction");
+    const userName = readText("userName");
+
+    const hasUserDetails = [
+        "userName",
+        "userBio",
+        "userGender",
+        "userAge",
+        "userOccupation",
+        "userCustomSettings"
+    ].some(key => readText(key) !== "");
+
+    // 用户尚未确认时，不创建任何卡片
+    if (identityAction !== "confirmed" && identityAction !== "skip") {
+        return {
+            name: "创建角色",
+            success: false,
+            error: "用户尚未确认身份。请先主动询问用户想扮演什么人物，结合文档推荐身份方向，根据用户回答提供完整身份草稿，并等待用户明确同意后再创建。"
+        };
+    }
+
+    // 确认创建身份时，检查必要信息
+    if (identityAction === "confirmed" && (!userName || !readText("userBio"))) {
+        return {
+            name: "创建角色",
+            success: false,
+            error: "创建用户身份时必须提供用户姓名和完整人设。"
+        };
+    }
+
+    // 用户选择仅创建角色卡
+    if (identityAction === "skip" && hasUserDetails) {
+        return {
+            name: "创建角色",
+            success: false,
+            error: "仅创建角色卡时请勿填写用户身份字段。"
+        };
+    }
+
+    const identityStore = identityAction === "confirmed"
+        ? await import("./settings-storage")
+        : null;
+
+    // 保留原有角色创建功能
     const chars = loadCharacters();
-    if (chars.find((c) => c.name === args.name)) return { name: "创建角色", success: false, error: "已存在同名角色" };
+
+    if (chars.find((c) => c.name === args.name)) {
+        return {
+            name: "创建角色",
+            success: false,
+            error: "已存在同名角色"
+        };
+    }
+
     const now = new Date().toISOString();
-    const briefPersona = typeof args.briefPersona === "string" ? args.briefPersona.trim() : "";
+
+    const briefPersona = typeof args.briefPersona === "string"
+        ? args.briefPersona.trim()
+        : "";
+
     const newChar = {
         id: `char_${Date.now()}`,
         name: args.name as string,
@@ -1916,9 +2009,92 @@ async function handleCreateCharacter(args: Record<string, unknown>): Promise<Too
         createdAt: now,
         updatedAt: now,
     };
+
     chars.push(newChar as typeof chars[number]);
     saveCharacters(chars);
-    return { name: "创建角色", success: true, data: `已创建角色 ${newChar.name} (${newChar.id})${briefPersona ? "，含简量人设" : ""}` };
+
+    // 用户确认后，创建用户身份并自动绑定
+    if (identityAction === "confirmed" && identityStore) {
+        try {
+            const {
+                loadUserIdentities,
+                saveUserIdentities,
+                loadBindingConfig,
+                saveBindingConfig,
+                getCharacterBinding,
+                setCharacterBinding
+            } = identityStore;
+
+            // 根据用户确认的身份草稿生成身份卡
+            const identity = {
+                id: `identity-${newChar.id}`,
+                name: userName,
+                bio: readText("userBio"),
+                gender: readText("userGender"),
+                age: readText("userAge"),
+                occupation: readText("userOccupation"),
+                customSettings: readText("userCustomSettings")
+            };
+
+            // 读取已有身份，避免覆盖
+            const identities = loadUserIdentities();
+
+            // 读取原有角色绑定配置
+            const config = loadBindingConfig();
+
+            const binding = getCharacterBinding(
+                config,
+                newChar.id
+            );
+
+            // 为新角色设置专属用户身份
+            const updatedBinding = {
+                ...binding,
+                defaults: {
+                    ...binding.defaults,
+                    userIdentityId: identity.id
+                },
+                appOverrides: {
+                    ...binding.appOverrides,
+                    chat: {
+                        ...binding.appOverrides.chat,
+                        userIdentityId: identity.id
+                    }
+                }
+            };
+
+            // 保存新的用户身份
+            saveUserIdentities([
+                ...identities,
+                identity
+            ]);
+
+            // 保存角色与用户身份的绑定关系
+            saveBindingConfig(
+                setCharacterBinding(config, updatedBinding)
+            );
+
+            return {
+                name: "创建角色",
+                success: true,
+                data: `已根据用户确认的设定创建角色「${newChar.name}」(${newChar.id})${briefPersona ? "，含简量人设" : ""}，同时创建用户身份「${identity.name}」，并完成专属身份绑定。`
+            };
+
+        } catch {
+            return {
+                name: "创建角色",
+                success: false,
+                error: `角色「${newChar.name}」已创建，但用户身份保存或绑定未完成，请在设置中检查。`
+            };
+        }
+    }
+
+    // 仅创建角色卡时，保留原有返回结果
+    return {
+        name: "创建角色",
+        success: true,
+        data: `已创建角色 ${newChar.name} (${newChar.id})${briefPersona ? "，含简量人设" : ""}`
+    };
 }
 
 async function handleUpdateCharacterField(args: Record<string, unknown>, ctx: MascotToolContext): Promise<ToolResult> {

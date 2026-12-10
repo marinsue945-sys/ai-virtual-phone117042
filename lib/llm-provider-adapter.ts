@@ -669,7 +669,7 @@ function buildGeminiRequest(
             functionDeclarations: options.tools.map((tool) => ({
                 name: tool.name,
                 description: tool.description,
-                parameters: stringifyToolSchemaEnums(tool.parameters),
+                parametersJsonSchema: tool.parameters,
             })),
         }];
     }
@@ -688,7 +688,7 @@ function buildGeminiRequest(
 function compactGeminiContents(messages: LlmRequestMessage[]): Array<{ role: "user" | "model" | "tool"; parts: unknown[] }> {
     const compacted: Array<{ role: "user" | "model" | "tool"; parts: unknown[] }> = [];
     for (const message of messages) {
-        const role = message.role === "assistant" ? "model" : message.role === "tool" ? "tool" : "user";
+                const role = message.role === "assistant" ? "model" : "user";
         const parts = geminiParts(message);
         const last = compacted[compacted.length - 1];
         if (last && last.role === role) last.parts.push(...parts);
