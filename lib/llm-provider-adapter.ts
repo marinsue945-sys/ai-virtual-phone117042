@@ -669,7 +669,7 @@ function buildGeminiRequest(
             functionDeclarations: options.tools.map((tool) => ({
                 name: tool.name,
                 description: tool.description,
-                parameters: stringifyToolSchemaEnums(tool.parameters),
+                parametersJsonSchema: tool.parameters,
             })),
         }];
     }
