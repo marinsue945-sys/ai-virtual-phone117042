@@ -23,7 +23,7 @@ import type {
 
 // 数据库名称及版本
 export const SMART_DOCUMENT_DB_NAME = "AiPhoneDocumentDB";
-export const SMART_DOCUMENT_DB_VERSION = 1;
+export const SMART_DOCUMENT_DB_VERSION = 2;
 
 // 带有会话索引的内部关联记录
 interface StoredDocumentBinding extends SmartDocumentBinding {
@@ -63,7 +63,7 @@ class SmartDocumentDatabase extends Dexie {
   constructor() {
     super(SMART_DOCUMENT_DB_NAME);
 
-    this.version(SMART_DOCUMENT_DB_VERSION).stores({
+        this.version(1).stores({
       documents: "id, status, format, updatedAt",
 
       sources: "[documentId+revision]",
@@ -76,6 +76,10 @@ class SmartDocumentDatabase extends Dexie {
 
       readingJobs:
         "id, documentId, bindingId, status, updatedAt",
+    });
+
+    this.version(2).stores({
+      analysisResults: "[jobId+key], jobId",
     });
   }
 }
@@ -664,4 +668,234 @@ export async function getSmartDocumentChunksPage(
       nextIndex: endIndex < record.chunkCount ? endIndex : null,
     };
   });
+}
+
+
+// ===== 智能文档：全文阅读任务与分析检查点 =====
+
+export interface SmartDocumentFullReadingJob extends SmartDocumentReadingJob {
+  profileKey: string;
+  checkpointVersion: number;
+}
+
+export interface SmartDocumentAnalysisResult {
+  jobId: string;
+  key: string;
+  text: string;
+  createdAt: number;
+}
+
+function validReadingProfile(key: string): boolean {
+  return /^[a-f0-9]{64}$/.test(key);
+}
+
+function analysisTable(db: SmartDocumentDatabase) {
+  return db.table<SmartDocumentAnalysisResult, [string, string]>("analysisResults");
+}
+
+function isFullReadingJob(job: SmartDocumentReadingJob): job is SmartDocumentFullReadingJob {
+  const value = job as SmartDocumentFullReadingJob;
+  return job.strategy === "full" && validReadingProfile(value.profileKey) &&
+    Number.isSafeInteger(value.checkpointVersion) && value.checkpointVersion >= 0;
+}
+
+function matchesReadingJob(
+  job: SmartDocumentReadingJob,
+  record: SmartDocumentRecord,
+  scope: SmartDocumentScope,
+  bindingId: string,
+): job is SmartDocumentFullReadingJob {
+  return isFullReadingJob(job) && job.bindingId === bindingId &&
+    job.documentId === record.id && job.revision === record.revision &&
+    job.totalChunks === record.chunkCount &&
+    createDocumentScopeKey(job.scope) === createDocumentScopeKey(scope);
+}
+
+async function requireFullReadingJob(
+  db: SmartDocumentDatabase,
+  scope: SmartDocumentScope,
+  bindingId: string,
+  jobId: string,
+): Promise<SmartDocumentFullReadingJob> {
+  const record = await requireActiveSmartDocument(db, scope, bindingId);
+  const job = await db.readingJobs.get(jobId);
+  if (record.status !== "ready" || !job || !matchesReadingJob(job, record, scope, bindingId)) {
+    throw new Error("阅读任务不存在，或不属于当前会话及文档版本。");
+  }
+  return job;
+}
+
+// profileKey 由后续阅读引擎根据非密钥模型配置、预算和分析协议计算。
+// 不保存 API Key、请求头或包含密钥的 URL。
+export async function createSmartDocumentFullReadingJob(
+  scope: SmartDocumentScope,
+  bindingId: string,
+  instruction: string,
+  profileKey: string,
+): Promise<SmartDocumentFullReadingJob> {
+  if (!instruction.trim() || !validReadingProfile(profileKey)) {
+    throw new Error("阅读指令或模型配置标识无效。");
+  }
+  const db = getDocumentDatabase();
+  return db.transaction("rw", [db.bindings, db.documents, db.readingJobs], async () => {
+    const record = await requireActiveSmartDocument(db, scope, bindingId);
+    if (record.status !== "ready" || record.chunkCount < 1) {
+      throw new Error("文档分块尚未准备就绪。");
+    }
+    const now = Date.now();
+    const job: SmartDocumentFullReadingJob = {
+      id: createDocumentId("reading"),
+      documentId: record.id,
+      revision: record.revision,
+      bindingId,
+      scope: { ...scope },
+      instruction,
+      strategy: "full",
+      status: "pending",
+      totalChunks: record.chunkCount,
+      completedChunkIds: [],
+      failedChunkIds: [],
+      requestCount: 0,
+      retryCount: 0,
+      createdAt: now,
+      updatedAt: now,
+      profileKey,
+      checkpointVersion: 0,
+    };
+    await db.readingJobs.add(job);
+    return job;
+  });
+}
+
+export async function listSmartDocumentFullReadingJobs(
+  scope: SmartDocumentScope,
+  bindingId: string,
+): Promise<SmartDocumentFullReadingJob[]> {
+  const db = getDocumentDatabase();
+  return db.transaction("r", [db.bindings, db.documents, db.readingJobs], async () => {
+    const record = await requireActiveSmartDocument(db, scope, bindingId);
+    if (record.status !== "ready") return [];
+    const jobs = await db.readingJobs.where("bindingId").equals(bindingId).toArray();
+    return jobs.filter((job): job is SmartDocumentFullReadingJob =>
+      matchesReadingJob(job, record, scope, bindingId)
+    ).sort((a, b) => b.updatedAt - a.updatedAt);
+  });
+}
+
+export async function getSmartDocumentFullReadingJob(
+  scope: SmartDocumentScope,
+  bindingId: string,
+  jobId: string,
+): Promise<SmartDocumentFullReadingJob> {
+  const db = getDocumentDatabase();
+  return db.transaction("r", [db.bindings, db.documents, db.readingJobs], () =>
+    requireFullReadingJob(db, scope, bindingId, jobId)
+  );
+}
+
+function checkAnalysisKey(key: string): void {
+  if (typeof key !== "string" || !key.trim() || key.length > 512) {
+    throw new Error("分析结果编号无效。");
+  }
+}
+
+export async function getSmartDocumentAnalysisResult(
+  scope: SmartDocumentScope,
+  bindingId: string,
+  jobId: string,
+  key: string,
+): Promise<SmartDocumentAnalysisResult | undefined> {
+  checkAnalysisKey(key);
+  const db = getDocumentDatabase();
+  const results = analysisTable(db);
+  return db.transaction("r", [db.bindings, db.documents, db.readingJobs, results], async () => {
+    await requireFullReadingJob(db, scope, bindingId, jobId);
+    return results.get([jobId, key]);
+  });
+}
+
+export interface SmartDocumentReadingCheckpoint {
+  expectedVersion: number;
+  status?: SmartDocumentReadingJob["status"];
+  // 已完整分析的连续原文片段数量，不包含仅部分完成的片段。
+  completedThrough?: number;
+  failedChunkIndex?: number;
+  requestDelta?: number;
+  retryDelta?: number;
+  result?: { key: string; text: string };
+  error?: string;
+}
+
+function checkedReadingCount(value: number): number {
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error("阅读进度或请求计数无效。");
+  return value;
+}
+
+// 保存分析结果和阅读进度的原子操作。不能先标记已读再保存分析。
+export async function saveSmartDocumentReadingCheckpoint(
+  scope: SmartDocumentScope,
+  bindingId: string,
+  jobId: string,
+  checkpoint: SmartDocumentReadingCheckpoint,
+): Promise<SmartDocumentFullReadingJob> {
+  const db = getDocumentDatabase();
+  const results = analysisTable(db);
+  try {
+    return await db.transaction("rw", [db.bindings, db.documents, db.readingJobs, results], async () => {
+      const job = await requireFullReadingJob(db, scope, bindingId, jobId);
+      if (job.checkpointVersion !== checkpoint.expectedVersion) {
+        throw new Error("阅读进度已变化，请重新读取任务状态。");
+      }
+      if (job.status === "completed") throw new Error("全文阅读已经完成，不允许覆盖已有结果。");
+      const oldCount = job.completedChunkIds.length;
+      const nextCount = checkedReadingCount(checkpoint.completedThrough ?? oldCount);
+      const status = checkpoint.status ?? job.status;
+      const result = checkpoint.result;
+      if (nextCount < oldCount || nextCount > job.totalChunks) throw new Error("阅读进度超出有效范围。");
+      if (nextCount > oldCount && result?.key !== `coverage:${oldCount}:${nextCount}`) {
+        throw new Error("缺少对应的片段分析结果，不能标记为已读。");
+      }
+      if (result?.key.startsWith("coverage:") && nextCount === oldCount) {
+        throw new Error("原文覆盖结果必须与新增已读进度同时保存。");
+      }
+      if (status === "completed" && (oldCount !== job.totalChunks || nextCount !== oldCount || result?.key !== "final")) {
+        throw new Error("尚未完成全部片段分析及最终汇总，不能标记全文阅读完成。");
+      }
+      if (result?.key === "final" && status !== "completed") throw new Error("最终结果必须与全文完成状态同时保存。");
+      const completed = [...job.completedChunkIds];
+      for (let i = oldCount; i < nextCount; i++) completed.push(`${job.documentId}:${job.revision}:${i}`);
+      const failed = new Set(job.failedChunkIds);
+      for (let i = oldCount; i < nextCount; i++) failed.delete(`${job.documentId}:${job.revision}:${i}`);
+      if (checkpoint.failedChunkIndex !== undefined) {
+        const index = checkedReadingCount(checkpoint.failedChunkIndex);
+        if (index < nextCount || index >= job.totalChunks) throw new Error("失败片段位置无效。");
+        failed.add(`${job.documentId}:${job.revision}:${index}`);
+      }
+      const requestCount = checkedReadingCount(job.requestCount + checkedReadingCount(checkpoint.requestDelta ?? 0));
+      const retryCount = checkedReadingCount(job.retryCount + checkedReadingCount(checkpoint.retryDelta ?? 0));
+      if (retryCount > requestCount) throw new Error("阅读重试计数无效。");
+      const updated: SmartDocumentFullReadingJob = {
+        ...job,
+        status,
+        completedChunkIds: completed,
+        failedChunkIds: [...failed],
+        requestCount,
+        retryCount,
+        checkpointVersion: job.checkpointVersion + 1,
+        updatedAt: Date.now(),
+      };
+      if (checkpoint.error) updated.error = checkpoint.error;
+      else delete updated.error;
+      if (result) {
+        checkAnalysisKey(result.key);
+        if (typeof result.text !== "string" || !result.text.trim()) throw new Error("AI 分析结果为空，不能保存为已完成。");
+        // add 不允许覆盖同一任务中已保存的分析结果。
+        await results.add({ jobId, key: result.key, text: result.text, createdAt: updated.updatedAt });
+      }
+      await db.readingJobs.put(updated);
+      return updated;
+    });
+  } catch (error) {
+    throw normalizeDocumentStorageError(error);
+  }
 }
