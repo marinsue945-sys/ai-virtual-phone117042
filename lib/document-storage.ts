@@ -479,3 +479,189 @@ export async function getSmartDocumentSource(
     }
   );
 }
+// ===== 智能文档：分块保存与按页读取 =====
+
+function checkDocumentStorageAbort(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException("已取消文档分块保存。", "AbortError");
+  }
+}
+
+// 此辅助函数必须在包含 bindings 和 documents 的事务内调用。
+async function requireActiveSmartDocument(
+  db: SmartDocumentDatabase,
+  scope: SmartDocumentScope,
+  bindingId: string,
+): Promise<SmartDocumentRecord> {
+  const binding = await requireDocumentBinding(db, scope, bindingId);
+  if (!binding.enabled) {
+    throw new Error("这份文档已停止作为当前会话的参考资料。");
+  }
+  const record = await db.documents.get(binding.documentId);
+  if (!record) throw new Error("本地文档记录不存在。");
+  return record;
+}
+
+// 按照原文位置逐片核对，不能只比较总字符数。
+function validateSmartDocumentChunks(
+  record: SmartDocumentRecord,
+  source: SmartDocumentSource,
+  chunks: readonly SmartDocumentChunk[],
+  signal?: AbortSignal,
+): void {
+  const text = source.sourceText;
+  if (
+    source.documentId !== record.id ||
+    source.revision !== record.revision ||
+    source.originalFile.size !== record.sizeBytes ||
+    text.length !== record.charCount ||
+    !chunks.length
+  ) {
+    throw new Error("文档原文或分块信息不完整。");
+  }
+
+  let covered = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    checkDocumentStorageAbort(signal);
+    const chunk = chunks[i];
+    const range = chunk.sourceRanges[0];
+    if (
+      chunk.documentId !== record.id ||
+      chunk.revision !== record.revision ||
+      chunk.index !== i ||
+      chunk.id !== `${record.id}:${record.revision}:${i}` ||
+      chunk.sourceRanges.length !== 1 ||
+      !range ||
+      !Number.isSafeInteger(range.start) ||
+      !Number.isSafeInteger(range.end) ||
+      range.start < 0 ||
+      range.start > covered ||
+      range.end <= covered ||
+      range.end > text.length ||
+      chunk.overlapChars !== covered - range.start ||
+      chunk.text !== text.slice(range.start, range.end) ||
+      !Number.isSafeInteger(chunk.estimatedTokens) ||
+      chunk.estimatedTokens <= 0
+    ) {
+      throw new Error(`第 ${i + 1} 个文档片段未通过完整性检查，未保存分块。`);
+    }
+    covered = range.end;
+  }
+  if (covered !== text.length) {
+    throw new Error("分块没有覆盖完整正文，未保存分块。");
+  }
+}
+
+// 分批写入，但整个保存过程使用同一事务。
+// 已就绪的分块版本保持不变，后续阅读时可再拆分请求。
+export async function saveSmartDocumentChunks(
+  scope: SmartDocumentScope,
+  bindingId: string,
+  chunks: readonly SmartDocumentChunk[],
+  signal?: AbortSignal,
+): Promise<SmartDocumentRecord> {
+  try {
+    checkDocumentStorageAbort(signal);
+    const db = getDocumentDatabase();
+    return await db.transaction(
+      "rw",
+      [db.bindings, db.documents, db.sources, db.chunks],
+      async () => {
+        const record = await requireActiveSmartDocument(db, scope, bindingId);
+        if (record.status === "ready") {
+          throw new Error("文档分块已经保存，请直接读取已有分块。");
+        }
+        const source = await db.sources.get([record.id, record.revision]);
+        if (!source) throw new Error("完整原文不存在，请重新导入文档。");
+        validateSmartDocumentChunks(record, source, chunks, signal);
+
+        // 只处理当前尚未就绪的文档版本，不修改原始文件。
+        await db.chunks.where("[documentId+revision]")
+          .equals([record.id, record.revision]).delete();
+
+        const batchSize = 32;
+        for (let i = 0; i < chunks.length; i += batchSize) {
+          checkDocumentStorageAbort(signal);
+          await db.chunks.bulkAdd(chunks.slice(i, i + batchSize));
+        }
+        checkDocumentStorageAbort(signal);
+        const updated: SmartDocumentRecord = {
+          ...record,
+          status: "ready",
+          chunkCount: chunks.length,
+          updatedAt: Date.now(),
+        };
+        delete updated.error;
+        await db.documents.put(updated);
+        checkDocumentStorageAbort(signal);
+        return updated;
+      },
+    );
+  } catch (error) {
+    throw normalizeDocumentStorageError(error);
+  }
+}
+
+// 导入流程失败时调用。保留原文，允许以后重新分块。
+export async function markSmartDocumentIndexingFailed(
+  scope: SmartDocumentScope,
+  bindingId: string,
+  message: string,
+): Promise<void> {
+  const db = getDocumentDatabase();
+  await db.transaction("rw", [db.bindings, db.documents], async () => {
+    const record = await requireActiveSmartDocument(db, scope, bindingId);
+    if (record.status === "ready") return;
+    await db.documents.update(record.id, {
+      status: "failed",
+      error: message || "文档分块处理失败。",
+      updatedAt: Date.now(),
+    });
+  });
+}
+
+export interface SmartDocumentChunkPage {
+  chunks: SmartDocumentChunk[];
+  revision: number;
+  totalChunks: number;
+  nextIndex: number | null;
+}
+
+// 使用数据库索引按序读取，不加载完整原文或全部片段。
+export async function getSmartDocumentChunksPage(
+  scope: SmartDocumentScope,
+  bindingId: string,
+  options: { startIndex?: number; limit?: number; expectedRevision?: number } = {},
+): Promise<SmartDocumentChunkPage> {
+  const startIndex = options.startIndex ?? 0;
+  const limit = options.limit ?? 32;
+  if (!Number.isSafeInteger(startIndex) || startIndex < 0 ||
+      !Number.isSafeInteger(limit) || limit < 1 || limit > 128) {
+    throw new Error("文档片段分页参数无效。");
+  }
+  const db = getDocumentDatabase();
+  return db.transaction("r", [db.bindings, db.documents, db.chunks], async () => {
+    const record = await requireActiveSmartDocument(db, scope, bindingId);
+    if (record.status !== "ready") throw new Error("文档分块尚未准备就绪。");
+    if (options.expectedRevision !== undefined && options.expectedRevision !== record.revision) {
+      throw new Error("文档版本已变化，请重新读取。");
+    }
+    if (startIndex > record.chunkCount) throw new Error("文档片段位置超出范围。");
+    const endIndex = Math.min(startIndex + limit, record.chunkCount);
+    const chunks = startIndex === endIndex ? [] : await db.chunks
+      .where("[documentId+revision+index]")
+      .between([record.id, record.revision, startIndex], [record.id, record.revision, endIndex], true, false)
+      .toArray();
+    if (chunks.length !== endIndex - startIndex || chunks.some((chunk, i) =>
+      chunk.documentId !== record.id || chunk.revision !== record.revision || chunk.index !== startIndex + i
+    )) {
+      throw new Error("本地文档片段不完整，请重新处理文档。");
+    }
+    return {
+      chunks,
+      revision: record.revision,
+      totalChunks: record.chunkCount,
+      nextIndex: endIndex < record.chunkCount ? endIndex : null,
+    };
+  });
+}
