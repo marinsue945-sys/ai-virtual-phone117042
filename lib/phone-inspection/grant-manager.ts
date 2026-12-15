@@ -151,3 +151,61 @@ export function finishInspectionTask(taskId: string): void {
 export function revokeAllInspectionGrants(): void {
   activeGrant = null;
 }
+
+
+
+/**
+ * 反向查手机 - 数据来源预检查
+ * 在读取聊天会话等资料之前验证授权。
+ * 仅供可信应用代码调用。
+ */
+export type InspectionSourceRequest = Pick<
+  InspectionAccessRequest,
+  | "characterId"
+  | "conversationId"
+  | "taskId"
+  | "category"
+  | "sourceId"
+>;
+
+export interface InspectionSourceWindow {
+  dataFrom: number | null;
+  dataUntil: number;
+}
+
+export function getInspectionSourceWindow(
+  request: InspectionSourceRequest
+): InspectionSourceWindow {
+  const now = Date.now();
+
+  removeExpiredGrant(now);
+
+  const grant = activeGrant;
+
+  if (!grant) {
+    throw new Error("尚未获得有效的查手机授权");
+  }
+
+  // 使用授权自身的时间上界进行来源预检查。
+  // 真正读取记录时仍须检查每条记录的实际时间。
+  const result = checkInspectionAccess(
+    grant,
+    {
+      ...request,
+      action: "read",
+      recordTimestamp: grant.dataUntil,
+    },
+    now
+  );
+
+  if (result.allowed === false) {
+    throw new Error(result.reason);
+  }
+
+  // 仅返回允许读取的时间范围。
+  // 不返回完整授权对象或其他资料来源。
+  return {
+    dataFrom: grant.dataFrom,
+    dataUntil: grant.dataUntil,
+  };
+}
