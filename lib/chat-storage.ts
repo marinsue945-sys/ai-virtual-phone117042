@@ -2215,3 +2215,69 @@ export function getLatestCharacterStateValues(
 
     return candidates[0]?.stateValues || [];
 }
+
+
+
+/**
+ * 反向查手机 - 可授权的私聊会话列表
+ * 只读取已加载的缓存，不修改原有数据。
+ * 仅供用户授权界面使用，不向 AI 暴露完整列表。
+ */
+export function listInspectionChatSources(
+  currentSessionId: string,
+  characters: readonly { id: string; name: string }[]
+): { sourceId: string; name: string }[] {
+  if (!_hydrated) return [];
+
+  const current = _sessionsCache.find(
+    (session) => session.id === currentSessionId
+  );
+  if (!current || current.isGroup || current.isSpectator) return [];
+
+  const removed = loadRemovedContactIds();
+  const contacts = new Map(
+    _contactsCache.map((contact) => [contact.characterId, contact])
+  );
+  const names = new Map(
+    characters.map((character) => [character.id, character.name])
+  );
+  const result: { sourceId: string; name: string }[] = [];
+  const seen = new Set<string>();
+
+  for (const session of _sessionsCache) {
+    if (
+      session.isGroup ||
+      session.isSpectator ||
+      session.isBlacklisted ||
+      session.id === currentSessionId ||
+      session.contactId === current.contactId ||
+      typeof session.id !== "string" ||
+      !session.id.trim() ||
+      session.id.length > 256 ||
+      session.id === "*" ||
+      seen.has(session.id) ||
+      removed.has(session.contactId)
+    ) continue;
+
+    const contact = contacts.get(session.contactId);
+    const characterName = names.get(session.contactId);
+    if (!contact || !characterName?.trim()) continue;
+
+    const name = session.alias?.trim() ||
+      contact.nickname?.trim() || characterName.trim();
+
+    seen.add(session.id);
+    result.push({ sourceId: session.id, name });
+  }
+
+  const counts = new Map<string, number>();
+  for (const item of result) {
+    counts.set(item.name, (counts.get(item.name) || 0) + 1);
+  }
+  return result.map((item) => ({
+    sourceId: item.sourceId,
+    name: (counts.get(item.name) || 0) > 1
+      ? `${item.name}（${item.sourceId}）`
+      : item.name,
+  }));
+}
