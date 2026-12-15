@@ -67,13 +67,15 @@ async function readDocument(file: File): Promise<string> {
 }
 
 type DocumentPickerProps = {
-    onRead: (text: string) => void;
-    disabled?: boolean;
+  onRead: (text: string) => void;
+  onSmartDocumentFile?: (file: File) => void | Promise<void>;
+  disabled?: boolean;
 };
 
 export function DocumentPicker({
-    onRead,
-    disabled = false,
+  onRead,
+  onSmartDocumentFile,
+  disabled = false,
 }: DocumentPickerProps) {
     const fileRef = useRef<HTMLInputElement>(null);
     const aliveRef = useRef(true);
@@ -89,10 +91,19 @@ export function DocumentPicker({
     async function handleFile(file: File) {
         setBusy(true);
 
-        try {
-            const text = await readDocument(file);
+           try {
+      // 小卷与剧情可以通过独立入口接收完整文件，
+      // 后续交由智能文档系统解析、保存及自动分块。
+      if (onSmartDocumentFile) {
+        if (!aliveRef.current) return;
+        await onSmartDocumentFile(file);
+        return;
+      }
 
-            if (!aliveRef.current) return;
+      // 其他场景继续使用原有的文档读取方式。
+      const text = await readDocument(file);
+
+      if (!aliveRef.current) return;
 
             const content =
                 "\n\n【参考文档：" + file.name + "】\n" +
