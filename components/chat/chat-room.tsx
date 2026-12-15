@@ -1,4 +1,8 @@
 "use client";
+import { PhoneInspectionPanel } from "@/components/phone-inspection/inspection-panel";
+import { listInspectionChatSources } from "@/lib/chat-storage";
+import { useAccount } from "@/lib/account-context";
+import { isSelfHostedModeEnabled } from "@/lib/self-hosting";
 import { DocumentPicker } from "@/components/document-picker";
 import { hasDocumentMessage } from "@/components/document-message";
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -1161,6 +1165,29 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
     const [customPlusActions, setCustomPlusActions] = useState<RegisteredCustomAppChatPlusAction[]>(() => loadCustomAppChatPlusActions());
     const [activeCustomChatPlus, setActiveCustomChatPlus] = useState<ActiveCustomChatPlus | null>(null);
     const [showSettings, setShowSettings] = useState(false);
+	
+    const [showInspection, setShowInspection] = useState(false);
+    const { account: inspectionAccount } = useAccount();
+
+    useEffect(() => {
+        setShowInspection(false);
+
+        const closeInspection = () => {
+            setShowInspection(false);
+        };
+
+        const onVisibilityChange = () => {
+            if (document.hidden) closeInspection();
+        };
+
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        window.addEventListener("pagehide", closeInspection);
+
+        return () => {
+            document.removeEventListener("visibilitychange", onVisibilityChange);
+            window.removeEventListener("pagehide", closeInspection);
+        };
+    }, [session.id, inspectionAccount.id, offlineMode, showSettings]);
     const [showVoiceCall, setShowVoiceCall] = useState(false);
     const [showVideoCall, setShowVideoCall] = useState(false);
     const [callMinimized, setCallMinimized] = useState(false);
@@ -5461,7 +5488,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
             <header className="page-header chat-room-main-pane" data-ui="header">
                 <div className="page-header-safe-area" />
                 <div className="page-header-content">
-                    <button className="page-back-btn" type="button" onClick={onBack} aria-label="返回">
+                    <button className="page-back-btn" type="button"  onClick={() => { setShowInspection(false); onBack(); }} aria-label="返回">
                         <ChevronLeft size={24} strokeWidth={1.5} />
                     </button>
                     <span className="page-title" style={{ position: 'relative' }}>
@@ -5482,6 +5509,44 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     </span>
                 </div>
             </header>
+            {isSelfHostedModeEnabled() &&
+                inspectionAccount.id === "local_user" &&
+                inspectionAccount.status === "active" &&
+                !session.isGroup &&
+                !session.isSpectator &&
+                !session.isBlacklisted &&
+                !showSettings &&
+                character &&
+                character.id === session.contactId && (
+                    <div className="chat-room-main-pane shrink-0 px-3 py-1">
+                        <div className="flex justify-end">
+                            <button
+                                type="button"
+                                aria-expanded={showInspection}
+                                onClick={() => setShowInspection(value => !value)}
+                                className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-800"
+                            >
+                                {showInspection ? "关闭查手机" : "查手机"}
+                            </button>
+                        </div>
+
+                        {showInspection && (
+                            <div className="mt-2 max-h-[65dvh] overflow-y-auto">
+                                <PhoneInspectionPanel
+                                    scopeKey={inspectionAccount.id}
+                                    characterId={character.id}
+                                    characterName={session.alias || character.name}
+                                    conversationId={session.id}
+                                    sources={listInspectionChatSources(
+                                        session.id,
+                                        loadCharacters()
+                                    )}
+                                    onClose={() => setShowInspection(false)}
+                                />
+                            </div>
+                        )}
+                    </div>
+                )}
             <ChatPluginSlot
                 name="chat.header"
                 slotProps={{ sessionId: session.id, isGroup: !!session.isGroup }}
