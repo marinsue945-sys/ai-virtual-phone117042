@@ -5518,13 +5518,15 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                 !showSettings &&
                 character &&
                 character.id === session.contactId && (
-                    <div className="chat-room-main-pane shrink-0 px-3 py-1">
+                   
+<div className="chat-room-main-pane" style={{ position: "absolute", top: "calc(var(--safe-area-top, 48px) + var(--page-header-content-height, 54px) + var(--chat-plugin-header-height, 0px) + 2px)", right: 12, left: showInspection ? 12 : undefined, zIndex: 11 }}>
                         <div className="flex justify-end">
                             <button
                                 type="button"
                                 aria-expanded={showInspection}
                                 onClick={() => setShowInspection(value => !value)}
-                                className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-800"
+                                
+className="rounded-lg text-sm font-medium" style={{ backgroundColor: "#1f2937", color: "#ffffff", border: "1px solid #1f2937", height: 32, padding: "0 12px" }}
                             >
                                 {showInspection ? "关闭查手机" : "查手机"}
                             </button>
