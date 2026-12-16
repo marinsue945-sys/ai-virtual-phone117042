@@ -17,6 +17,35 @@ import {
     type MascotToolContext,
 } from "./mascot-tools";
 import { isMascotPanelOpen } from "./mascot-state";
+import type { SmartDocumentReference } from "./document-types";
+import type { MascotDocumentRequestOptions } from "./mascot-engine";
+import { resolveAuxiliaryApiConfig } from "./settings-storage";
+import { resolveSmartDocumentLimits } from "./document-token-budget";
+import { prepareMascotDocument, type MascotDocumentPrepareOptions } from "./mascot-document";
+
+export type MascotDocumentAttachment = {
+    sessionId: string;
+    reference: SmartDocumentReference;
+};
+
+export type MascotDocumentGenerationOptions = Partial<Pick<
+    MascotDocumentPrepareOptions,
+    "limits" | "outputTokens" | "requestLimit" | "onProgress" | "onStage" | "onQueueEvent" | "forceFull"
+>>;
+
+type StoredMascotDocumentMessage = MascotMsg & {
+    smartDocument?: SmartDocumentReference;
+};
+
+export function getMascotMessageDocument(msg: MascotMsg): SmartDocumentReference | undefined {
+    return (msg as StoredMascotDocumentMessage).smartDocument;
+}
+
+function notifyMascotDocument(message: string): void {
+    if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("global-notice", { detail: message }));
+    }
+}
 
 const MASCOT_DB_NAME = "AiPhoneMascotDB";
 const MASCOT_DB_VERSION = 2;
@@ -480,17 +509,27 @@ export function stopMascotGeneration() {
 export async function appendMascotMessage({
     text,
     images = [],
+    attachment,
 }: {
     text: string;
     images?: string[];
+    attachment?: MascotDocumentAttachment;
 }): Promise<boolean> {
     await hydrateMascotChat();
     const trimmed = text.trim();
-    if ((!trimmed && images.length === 0) || isThinking) return false;
+    if (isThinking) return false;
+    if (attachment && (attachment.sessionId !== activeSessionId || !trimmed)) {
+        throw new Error("请在文档所属的小卷会话中输入阅读要求。");
+    }
+    if (!trimmed && images.length === 0) return false;
 
-    const userMsg: MascotMsg = images.length > 0
-        ? { role: "user", text: trimmed, images, createdAt: new Date().toISOString() }
-        : { role: "user", text: trimmed, createdAt: new Date().toISOString() };
+    const userMsg: StoredMascotDocumentMessage = {
+        role: "user",
+        text: trimmed,
+        createdAt: new Date().toISOString(),
+        ...(images.length > 0 ? { images } : {}),
+        ...(attachment ? { smartDocument: { ...attachment.reference } } : {}),
+    };
     const shouldAutoTitle = !messages.some((msg) => msg.role === "user");
     const workingMessages = normalizeMessages([...messages, userMsg]);
     if (shouldAutoTitle && activeSessionId) {
@@ -504,13 +543,21 @@ export async function appendMascotMessage({
 
 export async function generateMascotReply({
     context = getMascotContext(),
+    documentOptions = {},
 }: {
     context?: MascotPageContext;
+    documentOptions?: MascotDocumentGenerationOptions;
 } = {}): Promise<void> {
     await hydrateMascotChat();
     if (isThinking) return;
     const latestVisibleMessage = [...messages].reverse().find((msg) => !msg.hidden && msg.role !== "tool");
     if (latestVisibleMessage?.role !== "user") return;
+
+    const reference = getMascotMessageDocument(latestVisibleMessage);
+    const sessionId = activeSessionId;
+    let document: MascotDocumentRequestOptions | undefined;
+    let acceptedDocumentResponse = false;
+    let documentStreamMessages: MascotMsg[] | undefined;
 
     let workingMessages = normalizeMessages(messages);
     setThinking(true);
@@ -527,9 +574,48 @@ export async function generateMascotReply({
         characterBackupIds: new Set<string>(),
     };
 
+    const onDocumentPageHide = () => {
+        abortRequested = true;
+        controller.abort();
+    };
+    if (reference && typeof window !== "undefined") {
+        window.addEventListener("pagehide", onDocumentPageHide);
+    }
+
     try {
+        if (reference) {
+            if (!sessionId) throw new Error("当前小卷会话不存在。");
+            const config = resolveAuxiliaryApiConfig("mascotApiConfigId");
+            if (!config) throw new Error("请先配置小卷使用的 API。");
+
+            const prepared = await prepareMascotDocument(
+                sessionId, reference, context, workingMessages, expandedPackageIds,
+                {
+                    ...documentOptions,
+                    config,
+                    preset: null,
+                    limits: documentOptions.limits ?? resolveSmartDocumentLimits(),
+                    signal: controller.signal,
+                },
+            );
+            if (prepared.phase === "paused" || controller.signal.aborted || abortRequested) {
+                notifyMascotDocument("文档阅读已暂停，可继续生成回复。");
+                return;
+            }
+            if (activeSessionId !== sessionId || !messages.includes(latestVisibleMessage)) {
+                throw new Error("当前文档任务已改变，请重新发送。");
+            }
+            document = prepared.document;
+        }
+
         for (let round = 0; round < MAX_ROUNDS; round += 1) {
             if (abortRequested) break;
+            if (document) {
+                const requestUser = workingMessages.slice(-40).reverse().find(msg => msg.role === "user");
+                if (activeSessionId !== sessionId || requestUser !== latestVisibleMessage) {
+                    throw new Error("文档任务已离开有效上下文，已停止后续工具请求。");
+                }
+            }
 
             let streamedDisplay = "";
             let lastStreamPaintAt = 0;
@@ -537,6 +623,8 @@ export async function generateMascotReply({
             const streamToolIds = new Set<string>();
             const streamToolMessages: MascotMsg[] = [];
             const paintStream = async (force = false) => {
+                if (document && (abortRequested || controller.signal.aborted ||
+                    activeSessionId !== sessionId || !messages.includes(latestVisibleMessage))) return;
                 const now = Date.now();
                 if (!force && streamedDisplay.length - lastStreamPaintLength < 12 && now - lastStreamPaintAt < 50) return;
                 lastStreamPaintAt = now;
@@ -552,6 +640,7 @@ export async function generateMascotReply({
                 }
                 liveItems.push(...streamToolMessages.map(withTimestamp));
                 publishMessages([...workingMessages, ...liveItems], { persist: false });
+                if (document) documentStreamMessages = messages;
                 await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
             };
 
@@ -561,6 +650,7 @@ export async function generateMascotReply({
                 expandedPackageIds,
                 {
                     signal: controller.signal,
+                    ...(document ? { document } : {}),
                     callbacks: {
                         async onAssistantDelta(delta) {
                             if (!delta) return;
@@ -587,7 +677,17 @@ export async function generateMascotReply({
                     },
                 },
             );
+            if (document && (abortRequested || controller.signal.aborted)) break;
+            if (document && (activeSessionId !== sessionId || !messages.includes(latestVisibleMessage))) {
+                notifyMascotDocument("文档任务所在会话已改变，已停止处理。");
+                return;
+            }
             if (streamedDisplay) await paintStream(true);
+            if (document && (abortRequested || controller.signal.aborted)) break;
+            if (document && (activeSessionId !== sessionId || !messages.includes(latestVisibleMessage))) {
+                notifyMascotDocument("文档任务所在会话已改变，已停止处理。");
+                return;
+            }
 
             const displayReply = response.reply.join("\n");
             const assistantMsg: MascotMsg = {
@@ -607,6 +707,7 @@ export async function generateMascotReply({
             }
             workingMessages = normalizeMessages([...workingMessages, assistantMsg]);
             publishMessages(workingMessages);
+            if (document) acceptedDocumentResponse = true;
 
             if (response.toolFetches.length > 0) {
                 for (const fetch of response.toolFetches) {
@@ -672,8 +773,14 @@ export async function generateMascotReply({
                     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
                     // 复用同一上下文，确保多轮工具调用共享角色备份状态。
+                    if (document && (activeSessionId !== sessionId || !messages.includes(latestVisibleMessage))) {
+                        notifyMascotDocument("文档任务所在会话已改变，已停止执行工具。");
+                        return;
+                    }
                     toolCtx.history = workingMessages;
-                    const result = await executeMascotToolCall(call, toolCtx);
+                    const result = document && (abortRequested || controller.signal.aborted)
+                        ? { success: false as const, error: "用户已停止，未执行该工具。", data: undefined, mediaAttachments: undefined }
+                        : await executeMascotToolCall(call, toolCtx);
                     if (result.success) mascotFillField({ field: call.name, value: result.data || "" });
 
                     const resultText = result.success ? (result.data || "完成") : (result.error || "未知错误");
@@ -700,12 +807,23 @@ export async function generateMascotReply({
         }
 
         if (abortRequested) {
+            if (reference && !acceptedDocumentResponse) {
+                notifyMascotDocument("文档任务已暂停，可继续生成回复。");
+                return;
+            }
             publishMessages([...workingMessages, { role: "user", text: "[用户中止了操作]", hidden: false, createdAt: new Date().toISOString() }]);
         }
         if (!isMascotPanelOpen() && typeof window !== "undefined") {
             window.dispatchEvent(new CustomEvent("global-notice", { detail: abortRequested ? "操作已中止" : "AI助手已完成操作 ✓" }));
         }
     } catch (err) {
+        if (reference && !acceptedDocumentResponse) {
+            const paused = abortRequested || controller.signal.aborted || (err as Error)?.name === "AbortError";
+            notifyMascotDocument(paused
+                ? "文档任务已暂停，可继续生成回复。"
+                : "文档任务未进入工具执行阶段：" + (err instanceof Error ? err.message : "处理失败"));
+            return;
+        }
         if ((err as Error).name !== "AbortError" && !abortRequested) {
             publishMessages([...workingMessages, { role: "mascot", text: `出错了...${(err as Error).message}`, createdAt: new Date().toISOString() }]);
             if (!isMascotPanelOpen() && typeof window !== "undefined") {
@@ -713,6 +831,14 @@ export async function generateMascotReply({
             }
         }
     } finally {
+        if (reference && typeof window !== "undefined") {
+            window.removeEventListener("pagehide", onDocumentPageHide);
+        }
+        // 清除未正式接收的流式临时消息，保留已保存的任务和用户指令。
+        if (reference && documentStreamMessages && messages === documentStreamMessages &&
+            activeSessionId === sessionId && messages.includes(latestVisibleMessage)) {
+            publishMessages(workingMessages, { persist: false });
+        }
         setThinking(false);
         abortController = null;
     }
@@ -722,13 +848,17 @@ export async function sendMascotMessage({
     text,
     images = [],
     context = getMascotContext(),
+    attachment,
+    documentOptions,
 }: {
     text: string;
     images?: string[];
     context?: MascotPageContext;
+    attachment?: MascotDocumentAttachment;
+    documentOptions?: MascotDocumentGenerationOptions;
 }): Promise<void> {
-    const accepted = await appendMascotMessage({ text, images });
-    if (accepted) await generateMascotReply({ context });
+    const accepted = await appendMascotMessage({ text, images, attachment });
+    if (accepted) await generateMascotReply({ context, documentOptions });
 }
 
 export function getMascotLastPreview(): string {
