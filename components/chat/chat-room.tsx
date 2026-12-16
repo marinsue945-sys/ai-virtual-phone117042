@@ -1,4 +1,11 @@
 "use client";
+import { PhoneInspectionPanel } from "@/components/phone-inspection/inspection-panel";
+import { generateInspectionReaction } from "@/lib/phone-inspection/inspection-engine";
+import type { InspectionRunRequest, InspectionRunResult } from "@/lib/phone-inspection/inspection-flow";
+import { getInspectionSourceWindow } from "@/lib/phone-inspection/grant-manager";
+import { listInspectionChatSources } from "@/lib/chat-storage";
+import { useAccount } from "@/lib/account-context";
+import { isSelfHostedModeEnabled } from "@/lib/self-hosting";
 import { DocumentPicker } from "@/components/document-picker";
 import { hasDocumentMessage } from "@/components/document-message";
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -83,7 +90,7 @@ import {
     matchChatScreenEffectRule,
     rollChatDiceFace,
 } from "@/lib/chat-screen-effects";
-import { abortableDelay, throwIfAborted } from "@/lib/abort-utils";
+import { abortableDelay, attachAbortSignal, throwIfAborted } from "@/lib/abort-utils";
 import { GROUP_SELF_KEY, canGroupAdminAct, applyGroupAdminAction, buildGroupAdminNoticeText, getGroupMemberDisplayName, getGroupMuteRemainingMs, getGroupRole, isGroupMuted, formatMuteRemainingLabel, resolveGroupMemberKeyByName, type GroupAdminAction } from "@/lib/group-admin";
 import { extractTextToolDirectiveText } from "@/lib/text-tool-protocol";
 import { emitChatPluginEvent, getChatPluginHookBus, runChatPluginTransform } from "@/lib/chat-plugin-hooks";
@@ -247,7 +254,7 @@ const STANDALONE_CARD_BUBBLE_STYLE = {
 } as const;
 
 function getChatFlowVisibleContent(msg: ChatMessage, displayContent?: string): string {
-    return normalizeTextBubbleContent(displayContent ?? msg.content);
+    return msg.phoneInspectionReaction ? msg.content.trim() : normalizeTextBubbleContent(displayContent ?? msg.content);
 }
 
 function isChatVisualMedia(msg: ChatMessage): boolean {
@@ -1161,6 +1168,29 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
     const [customPlusActions, setCustomPlusActions] = useState<RegisteredCustomAppChatPlusAction[]>(() => loadCustomAppChatPlusActions());
     const [activeCustomChatPlus, setActiveCustomChatPlus] = useState<ActiveCustomChatPlus | null>(null);
     const [showSettings, setShowSettings] = useState(false);
+	
+    const [showInspection, setShowInspection] = useState(false);
+    const { account: inspectionAccount } = useAccount();
+
+    useEffect(() => {
+        setShowInspection(false);
+
+        const closeInspection = () => {
+            setShowInspection(false);
+        };
+
+        const onVisibilityChange = () => {
+            if (document.hidden) closeInspection();
+        };
+
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        window.addEventListener("pagehide", closeInspection);
+
+        return () => {
+            document.removeEventListener("visibilitychange", onVisibilityChange);
+            window.removeEventListener("pagehide", closeInspection);
+        };
+    }, [session.id, inspectionAccount.id, offlineMode, showSettings]);
     const [showVoiceCall, setShowVoiceCall] = useState(false);
     const [showVideoCall, setShowVideoCall] = useState(false);
     const [callMinimized, setCallMinimized] = useState(false);
@@ -3590,6 +3620,70 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         return sent;
     };
 
+    // 反向查手机有独立的受限 AI 流程；最终只落库普通角色文字，不执行回复中的工具或动作。
+    const runPhoneInspection = async (request: InspectionRunRequest): Promise<InspectionRunResult> => {
+        throwIfAborted(request.signal);
+        if (!isSelfHostedModeEnabled() || inspectionAccount.id !== "local_user" ||
+            inspectionAccount.status !== "active" || offlineMode || showSettings ||
+            showVoiceCall || showVideoCall || !character || session.isGroup ||
+            session.isSpectator || session.isBlacklisted ||
+            request.characterId !== session.contactId || request.characterId !== character.id ||
+            request.conversationId !== session.id) {
+            throw new Error("当前角色或会话无法查阅");
+        }
+        if (isGeneratingRef.current || activeGenerationRuns.has(session.id) ||
+            isBackgroundReplyGenerating(session.id) || hasActiveGenerationLock(session.id)) {
+            throw new Error("请等待当前聊天生成完成");
+        }
+        cancelFollowUp(session.id);
+        const run = createGenerationRun(session.id);
+        const detach = attachAbortSignal(run.controller, request.signal);
+        isGeneratingRef.current = true;
+        setIsGenerating(true);
+        setGenerationLock(session.id);
+        try {
+            const outcome = await generateInspectionReaction({ ...request, signal: run.controller.signal });
+            throwIfAborted(run.controller.signal);
+            if (!isGenerationRunActive(session.id, run.runId) || document.hidden) {
+                throw new DOMException("Aborted", "AbortError");
+            }
+            // 保存前仍检查同一角色、会话、任务及每个来源的授权。
+            for (const sourceId of request.sourceIds) {
+                getInspectionSourceWindow({
+                    characterId: request.characterId,
+                    conversationId: request.conversationId,
+                    taskId: request.taskId,
+                    category: "chat",
+                    sourceId,
+                });
+            }
+            const current = loadChatSessions().find(item => item.id === request.conversationId);
+            if (!current || current.contactId !== request.characterId || current.isGroup ||
+                current.isSpectator || current.isBlacklisted) {
+                throw new Error("当前查阅会话已失效");
+            }
+            if (outcome.reply) {
+                pushChatMessage({
+                    sessionId: request.conversationId,
+                    role: "assistant",
+                    content: outcome.reply,
+                    phoneInspectionReaction: true,
+                });
+                syncMessagesFromStorage();
+            }
+            return outcome;
+        } finally {
+            detach();
+            if (finishGenerationRun(session.id, run.runId)) {
+                isGeneratingRef.current = false;
+                setIsGenerating(false);
+                clearGenerationLock(session.id);
+                const latest = loadChatMessages(session.id).at(-1);
+                setPendingGenerate(latest?.role === "user");
+            }
+        }
+    };
+
     const triggerAIResponse = async () => {
         if (isGeneratingRef.current) {
             if (activeGenerationRuns.has(session.id)) return;
@@ -5461,7 +5555,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
             <header className="page-header chat-room-main-pane" data-ui="header">
                 <div className="page-header-safe-area" />
                 <div className="page-header-content">
-                    <button className="page-back-btn" type="button" onClick={onBack} aria-label="返回">
+                    <button className="page-back-btn" type="button"  onClick={() => { setShowInspection(false); onBack(); }} aria-label="返回">
                         <ChevronLeft size={24} strokeWidth={1.5} />
                     </button>
                     <span className="page-title" style={{ position: 'relative' }}>
@@ -5482,6 +5576,51 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     </span>
                 </div>
             </header>
+            {isSelfHostedModeEnabled() &&
+                inspectionAccount.id === "local_user" &&
+                inspectionAccount.status === "active" &&
+                !session.isGroup &&
+                !session.isSpectator &&
+                !session.isBlacklisted &&
+                !showSettings &&
+                !offlineMode &&
+                !showVoiceCall &&
+                !showVideoCall &&
+                character &&
+                character.id === session.contactId && (
+                   
+<div className="chat-room-main-pane" style={{ position: "absolute", top: "calc(var(--safe-area-top, 48px) + var(--page-header-content-height, 54px) + var(--chat-plugin-header-height, 0px) + 2px)", right: 12, left: showInspection ? 12 : undefined, zIndex: 11 }}>
+                        <div className="flex justify-end">
+                            <button
+                                type="button"
+                                aria-expanded={showInspection}
+                                onClick={() => setShowInspection(value => !value)}
+                                
+className="rounded-lg text-sm font-medium" style={{ backgroundColor: "#1f2937", color: "#ffffff", border: "1px solid #1f2937", height: 32, padding: "0 12px" }}
+                            >
+                                {showInspection ? "关闭查手机" : "查手机"}
+                            </button>
+                        </div>
+
+                        {showInspection && (
+                            <div className="mt-2 max-h-[65dvh] overflow-y-auto">
+                                <PhoneInspectionPanel
+                                    scopeKey={inspectionAccount.id}
+                                    characterId={character.id}
+                                    characterName={session.alias || character.name}
+                                    conversationId={session.id}
+                                    sources={listInspectionChatSources(
+                                        session.id,
+                                        loadCharacters()
+                                    )}
+                                    busy={isGenerating || isOfflineGenerating}
+                                    onRun={runPhoneInspection}
+                                    onClose={() => setShowInspection(false)}
+                                />
+                            </div>
+                        )}
+                    </div>
+                )}
             <ChatPluginSlot
                 name="chat.header"
                 slotProps={{ sessionId: session.id, isGroup: !!session.isGroup }}
@@ -5842,7 +5981,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     // 内心卡片只展示本轮实际输出的状态值；旧数据没有 freshStateValues 时回退到合并快照
                     const cardStateValues = msg.freshStateValues ?? msg.stateValues;
                     const isSilentThought = !visibleContent && !renderMsg.mediaType && hasFoldedPanel && msg.role !== "user";
-                    const isStandaloneHtmlPreview = !renderMsg.mediaType && isStandaloneHtmlPreviewContent(bubbleDisplayContent);
+                    const isStandaloneHtmlPreview = !renderMsg.phoneInspectionReaction && !renderMsg.mediaType && isStandaloneHtmlPreviewContent(bubbleDisplayContent);
 const isDocumentBubble = renderMsg.role === "user" && !renderMsg.isRetracted && !renderMsg.mediaType && hasDocumentMessage(bubbleDisplayContent);				    
 				const isMediaBubble = (renderMsg.mediaType && CHAT_MEDIA_BUBBLE_TYPES.has(renderMsg.mediaType)) || isStandaloneHtmlPreview||isDocumentBubble;
                     // Empty bubble: no visible content AND no visual media AND no folded panel.

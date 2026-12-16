@@ -89,6 +89,11 @@ function PluginKindBubble({ msg, kind }: { msg: ChatMessage; kind: string }) {
  * Falls back to ReactMarkdown for plain text messages.
  */
 export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charName, userName, onSystemMessage, groupSize, onShowDetail, characterId, onMusicPlay, onActionSelect, displayContent, defaultTranslationExpanded = false }: MessageBubbleProps) {
+    // 查阅回复携带真实私聊上下文，必须按纯文字渲染；不经过 HTML、Markdown、
+    // 支付卡、外链预览、data-action 或插件消息尾部的富文本处理。
+    if (msg.phoneInspectionReaction) {
+        return <PlainTextContent content={msg.content} className="break-words" />;
+    }
     switch (msg.mediaType) {
         case "red_packet":
             return <RedPacketBubble msg={msg} charName={charName} userName={userName} groupSize={groupSize} onShowDetail={onShowDetail} />;
@@ -148,6 +153,7 @@ const textBubble =
         if (prev.msg.content !== next.msg.content) return false;
         if (prev.msg.mediaType !== next.msg.mediaType) return false;
         if (prev.msg.isRetracted !== next.msg.isRetracted) return false;
+        if (prev.msg.phoneInspectionReaction !== next.msg.phoneInspectionReaction) return false;
         if (prev.msg.isTyping !== next.msg.isTyping) return false;
         if (prev.msg.mediaData?.status !== next.msg.mediaData?.status) return false;
         if (prev.msg.mediaData?.label !== next.msg.mediaData?.label) return false;
